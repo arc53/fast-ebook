@@ -118,7 +118,7 @@ fn read_epub_inner<R: Read + Seek>(
     // 6. Extract items from ZIP
     let mut items = Vec::with_capacity(manifest_items.len());
     for manifest_item in manifest_items.values() {
-        let zip_path = resolve_relative(opf_base, &manifest_item.href);
+        let zip_path = find_entry_path(archive, opf_base, &manifest_item.href);
 
         let item_type = ItemType::from_media_type(
             &manifest_item.media_type,
@@ -167,7 +167,7 @@ fn read_epub_inner<R: Read + Seek>(
             .values()
             .find(|item| item.properties.as_ref().is_some_and(|p| p.contains("nav")));
         if let Some(nav_manifest) = nav_item {
-            let nav_path = resolve_relative(opf_base, &nav_manifest.href);
+            let nav_path = find_entry_path(archive, opf_base, &nav_manifest.href);
             if let Ok(nav_content) = read_zip_entry(archive, &nav_path) {
                 let nav_str = String::from_utf8_lossy(&nav_content);
                 if let Ok(nav_toc) = nav::parse_nav(&nav_str) {
@@ -183,7 +183,7 @@ fn read_epub_inner<R: Read + Seek>(
     if toc.is_empty() && !opts.ignore_ncx {
         if let Some(ncx_manifest_id) = &ncx_id {
             if let Some(ncx_manifest) = manifest_items.get(ncx_manifest_id) {
-                let ncx_path = resolve_relative(opf_base, &ncx_manifest.href);
+                let ncx_path = find_entry_path(archive, opf_base, &ncx_manifest.href);
                 if let Ok(ncx_content) = read_zip_entry(archive, &ncx_path) {
                     let ncx_str = String::from_utf8_lossy(&ncx_content);
                     if let Ok(ncx_toc) = ncx::parse_ncx(&ncx_str) {
@@ -342,6 +342,46 @@ pub fn resolve_relative(base: &str, href: &str) -> String {
     parts.join("/")
 }
 
+/// Find the ZIP path of the entry a manifest `href` points at.
+///
+/// An href is a URL, so a space or a non-ASCII letter in a file name is
+/// percent-encoded there but not in the ZIP. The path as written wins when it
+/// exists, because some books name the entry itself with the escapes.
+fn find_entry_path<R: Read + Seek>(archive: &zip::ZipArchive<R>, base: &str, href: &str) -> String {
+    let path = resolve_relative(base, href);
+    if archive.index_for_name(&path).is_some() {
+        return path;
+    }
+    match percent_decode(href).map(|decoded| resolve_relative(base, &decoded)) {
+        Some(decoded) if archive.index_for_name(&decoded).is_some() => decoded,
+        _ => path,
+    }
+}
+
+/// Decode the `%XX` escapes of a URL path. A `%` that starts no valid escape
+/// is kept. Returns `None` when the decoded bytes are not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let hex = |byte: &u8| (*byte as char).to_digit(16).map(|digit| digit as u8);
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(high), Some(low)) = (
+                bytes.get(i + 1).and_then(hex),
+                bytes.get(i + 2).and_then(hex),
+            ) {
+                decoded.push((high << 4) | low);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// Check the mimetype file. Logs warnings but does not fail.
 fn verify_mimetype<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) {
     if let Ok(mut file) = archive.by_name("mimetype") {
@@ -355,5 +395,26 @@ fn verify_mimetype<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_percent_decode() {
+        assert_eq!(percent_decode("a%20b.xhtml").unwrap(), "a b.xhtml");
+        assert_eq!(percent_decode("caf%C3%A9").unwrap(), "café");
+        assert_eq!(percent_decode("caf%c3%a9").unwrap(), "café");
+        assert_eq!(percent_decode("a+b").unwrap(), "a+b");
+    }
+
+    #[test]
+    fn test_percent_decode_keeps_invalid_escapes() {
+        for text in ["100%", "100%.xhtml", "a%2", "a%zzb", "%é"] {
+            assert_eq!(percent_decode(text).unwrap(), text);
+        }
+        assert_eq!(percent_decode("%FF"), None);
     }
 }
